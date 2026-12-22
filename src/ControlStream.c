@@ -83,6 +83,7 @@ typedef struct _QUEUED_ASYNC_CALLBACK {
             uint8_t left[DS_EFFECT_PAYLOAD_SIZE];
             uint8_t right[DS_EFFECT_PAYLOAD_SIZE];
         } dsAdaptiveTrigger;
+        LI_CURSOR_SYNC_EVENT cursorSync;
     } data;
     LINKED_BLOCKING_QUEUE_ENTRY entry;
 } QUEUED_ASYNC_CALLBACK, *PQUEUED_ASYNC_CALLBACK;
@@ -111,6 +112,9 @@ static int intervalTotalFrameCount;
 static uint64_t intervalStartTimeMs;
 static int lastIntervalLossPercentage;
 static int lastConnectionStatusUpdate;
+// Serval-local: whether the host is currently unanswering, so the interruption
+// and its recovery are each reported once rather than every loop iteration.
+static bool hostSilent;
 static uint32_t currentEnetSequenceNumber;
 static uint64_t firstFrameTimeMs;
 
@@ -127,6 +131,18 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 #define CONN_OKAY_LOSS_RATE 5
 #define CONN_STATUS_SAMPLE_PERIOD 3000
 
+// Serval-local: how long the host may leave us unacknowledged before the client
+// is told the stream is interrupted.
+//
+// ENet updates peer->lastReceiveTime when the host acknowledges one of our
+// reliable sends. The periodic ping is reliable and goes out every
+// PERIODIC_PING_INTERVAL_MS (100 ms) on Sunshine, and ENet pings an otherwise
+// idle peer every 500 ms, so a live host refreshes that stamp at least twice a
+// second. One full second of silence is ten unanswered pings on Sunshine and
+// two on anything older, and it is a fifth of the way to the 5-second peer
+// timeout that ends the session outright.
+#define CONTROL_INTERRUPTION_SILENCE_MS 1000
+
 #define IDX_START_A 0
 #define IDX_REQUEST_IDR_FRAME 0
 #define IDX_START_B 1
@@ -140,6 +156,11 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 #define IDX_SET_MOTION_EVENT 10
 #define IDX_SET_RGB_LED 11
 #define IDX_DS_ADAPTIVE_TRIGGERS 12
+#define IDX_CURSOR_SYNC 13
+
+// Caracal-only control extension. It is outside the stock packet-type table,
+// so older hosts ignore it rather than misinterpreting it.
+#define CARACAL_CURSOR_SYNC_PACKET_TYPE 0x7f20
 
 #define CONTROL_STREAM_TIMEOUT_SEC 10
 #define CONTROL_STREAM_LINGER_TIMEOUT_SEC 2
@@ -349,6 +370,7 @@ int initializeControlStream(void) {
     intervalStartTimeMs = 0;
     lastIntervalLossPercentage = 0;
     lastConnectionStatusUpdate = CONN_STATUS_OKAY;
+    hostSilent = false;
     firstFrameTimeMs = 0;
     currentEnetSequenceNumber = 0;
     usePeriodicPing = APP_VERSION_AT_LEAST(7, 1, 415);
@@ -1010,6 +1032,9 @@ static void asyncCallbackThreadFunc(void* context) {
                                                   queuedCb->data.dsAdaptiveTrigger.left,
                                                   queuedCb->data.dsAdaptiveTrigger.right);
             break;
+        case IDX_CURSOR_SYNC:
+            ListenerCallbacks.cursorSync(&queuedCb->data.cursorSync);
+            break;
         default:
             // Unhandled packet type from queueAsyncCallback()
             LC_ASSERT(false);
@@ -1026,7 +1051,8 @@ static bool needsAsyncCallback(unsigned short packetType) {
            packetType == packetTypes[IDX_SET_MOTION_EVENT] ||
            packetType == packetTypes[IDX_SET_RGB_LED] ||
            packetType == packetTypes[IDX_HDR_INFO] ||
-           packetType == packetTypes[IDX_DS_ADAPTIVE_TRIGGERS];
+           packetType == packetTypes[IDX_DS_ADAPTIVE_TRIGGERS] ||
+           packetType == CARACAL_CURSOR_SYNC_PACKET_TYPE;
 }
 
 static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLength) {
@@ -1087,6 +1113,22 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
         BbGetBytes(&bb, queuedCb->data.dsAdaptiveTrigger.right, DS_EFFECT_PAYLOAD_SIZE);
         queuedCb->typeIndex = IDX_DS_ADAPTIVE_TRIGGERS;
     }
+    else if (ctlHdr->type == CARACAL_CURSOR_SYNC_PACKET_TYPE) {
+        if (packetLength - (int)sizeof(*ctlHdr) != sizeof(LI_CURSOR_SYNC_EVENT)) {
+            free(queuedCb);
+            return;
+        }
+
+        BbGet8(&bb, &queuedCb->data.cursorSync.kind);
+        BbGet8(&bb, &queuedCb->data.cursorSync.flags);
+        BbGet8(&bb, &queuedCb->data.cursorSync.edge);
+        BbGet8(&bb, &queuedCb->data.cursorSync.reserved);
+        BbGet32(&bb, &queuedCb->data.cursorSync.generation);
+        BbGet32(&bb, &queuedCb->data.cursorSync.sequence);
+        BbGet32(&bb, &queuedCb->data.cursorSync.x);
+        BbGet32(&bb, &queuedCb->data.cursorSync.y);
+        queuedCb->typeIndex = IDX_CURSOR_SYNC;
+    }
     else {
         // Unhandled packet type from needsAsyncCallback()
         LC_ASSERT(false);
@@ -1112,11 +1154,20 @@ static void controlReceiveThreadFunc(void* context) {
     while (!PltIsThreadInterrupted(&controlReceiveThread)) {
         ENetEvent event;
         enet_uint32 waitTimeMs;
+        enet_uint32 silenceMs;
 
         PltLockMutex(&enetMutex);
 
         // Poll for new packets and process retransmissions
         err = serviceEnetHost(client, &event, 0);
+
+        // Serval-local: how long the host has left us unacknowledged. Read here,
+        // under the same lock as the service call that just refreshed
+        // serviceTime; reported below, outside the lock, so a client callback
+        // can never re-enter ENet while we hold it.
+        silenceMs = peer->lastReceiveTime != 0
+            ? ENET_TIME_DIFFERENCE(client->serviceTime, peer->lastReceiveTime)
+            : 0;
 
         // Compute the next time we need to wake up to handle
         // the RTO timer or a ping.
@@ -1147,9 +1198,33 @@ static void controlReceiveThreadFunc(void* context) {
             else {
                 waitTimeMs = MIN(waitTimeMs, peer->pingInterval);
             }
+
+            // Serval-local: and don't sleep through the moment the silence
+            // watchdog below has something to say. Once the host stops
+            // answering, the only thing left to wake this thread is the RTO
+            // timer, which the timeout backoff stretches to a second.
+            waitTimeMs = MIN(waitTimeMs, CONTROL_INTERRUPTION_SILENCE_MS / 4);
         }
 
         PltUnlockMutex(&enetMutex);
+
+        // Serval-local: tell the client the stream is interrupted while ENet is
+        // still trying to reach the host, rather than leaving it showing a
+        // frozen picture with no explanation until the peer timeout expires.
+        // Both edges are reported: a stream that recovers says so, and the
+        // client takes its notice back down.
+        if (silenceMs >= CONTROL_INTERRUPTION_SILENCE_MS) {
+            if (!hostSilent) {
+                hostSilent = true;
+                Limelog("Host has not acknowledged the control stream in %u ms\n", silenceMs);
+                ListenerCallbacks.connectionInterrupted(true);
+            }
+        }
+        else if (hostSilent) {
+            hostSilent = false;
+            Limelog("Host is acknowledging the control stream again\n");
+            ListenerCallbacks.connectionInterrupted(false);
+        }
 
         if (err == 0) {
             // Handle a pending disconnect after unsuccessfully polling
@@ -1701,6 +1776,42 @@ int sendInputPacketOnControlStream(unsigned char* data, int length, uint8_t chan
     return 0;
 }
 
+int LiSendCursorSyncEvent(uint8_t kind, uint8_t flags, uint8_t edge,
+                          uint32_t generation, uint32_t sequence,
+                          uint32_t x, uint32_t y) {
+    char payload[sizeof(LI_CURSOR_SYNC_EVENT)];
+    BYTE_BUFFER bb;
+    uint8_t channel;
+    uint32_t packetFlags;
+
+    if (client == NULL || peer == NULL || AppVersionQuad[0] < 5) {
+        return -2;
+    }
+
+    BbInitializeWrappedBuffer(&bb, payload, 0, sizeof(payload), BYTE_ORDER_LITTLE);
+    BbPut8(&bb, kind);
+    BbPut8(&bb, flags);
+    BbPut8(&bb, edge);
+    BbPut8(&bb, 0);
+    BbPut32(&bb, generation);
+    BbPut32(&bb, sequence);
+    BbPut32(&bb, x);
+    BbPut32(&bb, y);
+
+    if (kind == 1) {
+        channel = CTRL_CHANNEL_CURSOR_STATE;
+        packetFlags = 0; // unreliable, sequenced by ENet channel
+    }
+    else {
+        channel = CTRL_CHANNEL_CURSOR_OWNER;
+        packetFlags = ENET_PACKET_FLAG_RELIABLE;
+    }
+
+    return sendMessageAndForget(CARACAL_CURSOR_SYNC_PACKET_TYPE,
+                                sizeof(payload), payload, channel,
+                                packetFlags, false) ? 0 : -1;
+}
+
 // Called by the input stream to flush queued packets before a batching wait
 void flushInputOnControlStream(void) {
     if (AppVersionQuad[0] >= 5) {
@@ -1833,21 +1944,23 @@ int startControlStream(void) {
         // The 3DS can take a bit longer to set up when starting fresh
         enet_peer_timeout(peer, 2, 60000, 60000);
 #else
-        // Set the peer timeout to 10 seconds and limit backoff to 2x RTT
-        enet_peer_timeout(peer, 2, 10000, 10000);
+        // Set the peer timeout to 5 seconds and limit backoff to 2x RTT
+        //
+        // Serval-local: upstream uses 10 seconds here. ENet starts this clock at
+        // the first reliable send that goes unacked, and it pings every 500 ms,
+        // so 5000 means the host has to go silent for 5 to 5.5 seconds before
+        // the session is declared dead. That is still far longer than a Wi-Fi
+        // roam or an AWDL burst, and it halves the wait before the stream window
+        // stops and offers Reconnect (SES-020). The RTO cap moves with it
+        // (timeoutMaximum / 5), so retransmits go out every second instead of
+        // every two, which helps a stream that is only stumbling.
+        enet_peer_timeout(peer, 2, 5000, 5000);
 #endif
     }
     else {
-        // NB: Do NOT use ControlPortNumber here. 47995 is correct for these old versions.
-        LC_ASSERT(ControlPortNumber == 0);
-        ctlSock = connectTcpSocket(&RemoteAddr, AddrLen,
-            47995, CONTROL_STREAM_TIMEOUT_SEC);
-        if (ctlSock == INVALID_SOCKET) {
-            stopping = true;
-            return LastSocketFail();
-        }
-
-        enableNoDelay(ctlSock);
+        Limelog("Caracal requires the ENet control protocol\n");
+        stopping = true;
+        return -1;
     }
 
     err = PltCreateThread("ControlRecv", controlReceiveThreadFunc, NULL, &controlReceiveThread);

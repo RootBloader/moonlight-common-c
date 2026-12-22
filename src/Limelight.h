@@ -414,7 +414,7 @@ typedef void(*ConnListenerConnectionTerminated)(int errorCode);
 
 // This error is passed to ConnListenerConnectionTerminated() if no video data
 // was ever received for this connection after waiting several seconds. It likely
-// indicates a problem with traffic on UDP 47998 due to missing or incorrect
+// indicates a problem with traffic on UDP 9414 due to missing or incorrect
 // firewall or port forwarding rules.
 #define ML_ERROR_NO_VIDEO_TRAFFIC -100
 
@@ -483,6 +483,33 @@ typedef void(*ConnListenerSetAdaptiveTriggers)(uint16_t controllerNumber, uint8_
 // This callback is invoked to set a controller's RGB LED (if present).
 typedef void(*ConnListenerSetControllerLED)(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t b);
 
+// Caracal Cursor Sync events. Coordinates are normalized to 0...65535 with a
+// top-left origin, matching Windows GetCursorPos and the absolute mouse path.
+typedef struct _LI_CURSOR_SYNC_EVENT {
+    uint8_t kind;
+    uint8_t flags;
+    uint8_t edge;
+    uint8_t reserved;
+    uint32_t generation;
+    uint32_t sequence;
+    uint32_t x;
+    uint32_t y;
+} LI_CURSOR_SYNC_EVENT, *PLI_CURSOR_SYNC_EVENT;
+
+typedef void(*ConnListenerCursorSync)(const LI_CURSOR_SYNC_EVENT* event);
+
+// Serval-local: invoked with true when the host stops acknowledging control
+// stream traffic mid-session, and with false if it starts answering again.
+//
+// This is not a termination. The core is still retransmitting, and a stream
+// whose host comes back resumes with no further action. It exists because the
+// peer timeout that does end the connection is several seconds long, and until
+// it expires a client has nothing to show but a frozen picture. Video and audio
+// have already stopped by the time this fires: they travel over the same route,
+// and the host acknowledges control traffic several times a second while it is
+// alive.
+typedef void(*ConnListenerConnectionInterrupted)(bool interrupted);
+
 typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerStageStarting stageStarting;
     ConnListenerStageComplete stageComplete;
@@ -497,6 +524,8 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerSetMotionEventState setMotionEventState;
     ConnListenerSetControllerLED setControllerLED;
     ConnListenerSetAdaptiveTriggers setAdaptiveTriggers;
+    ConnListenerCursorSync cursorSync;
+    ConnListenerConnectionInterrupted connectionInterrupted;
 } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
 
 // Use this function to zero the connection callbacks when allocated on the stack or heap
@@ -568,6 +597,29 @@ const char* LiGetStageName(int stage);
 // ENet for the control stream (very old versions), or if the ENet peer is not connected.
 // This function may only be called between LiStartConnection() and LiStopConnection().
 bool LiGetEstimatedRttInfo(uint32_t* estimatedRtt, uint32_t* estimatedRttVariance);
+
+// Sends one Cursor Sync packet over Caracal's encrypted control stream. The
+// position kind is unreliable/sequenced; ownership kinds are reliable.
+int LiSendCursorSyncEvent(uint8_t kind, uint8_t flags, uint8_t edge,
+                          uint32_t generation, uint32_t sequence,
+                          uint32_t x, uint32_t y);
+
+// Sends one Opus packet of client microphone audio to the host, which plays it
+// into a virtual microphone so applications there hear it as a local input.
+//
+// This travels on the audio RTP socket rather than the control stream. The
+// control stream is the wrong shape twice over: its payloads are capped at 251
+// bytes by a fixed stack buffer, and its mutex is shared with every mouse and
+// keyboard event, so continuous audio there would contend with input latency.
+// The audio socket is already open, already bidirectional (the client pings the
+// host on it twice a second), and carries nothing upstream but those pings.
+//
+// Datagrams are distinguished from pings by length and a magic word: a ping is
+// exactly sizeof(SS_PING) bytes, a microphone packet is longer and carries
+// 'MIC0' where the ping's sequence number sits.
+//
+// Safe to call from any thread once the connection is up. Returns 0 on success.
+int LiSendMicrophonePacket(const void* data, int length);
 
 // This function queues a relative mouse move event to be sent to the remote server.
 int LiSendMouseMoveEvent(short deltaX, short deltaY);
@@ -904,23 +956,19 @@ typedef struct _RTP_VIDEO_STATS {
 const RTP_VIDEO_STATS* LiGetRTPVideoStats(void);
 
 // Port index flags for use with LiGetPortFromPortFlagIndex() and LiGetProtocolFromPortFlagIndex()
-#define ML_PORT_INDEX_TCP_47984 0
-#define ML_PORT_INDEX_TCP_47989 1
-#define ML_PORT_INDEX_TCP_48010 2
-#define ML_PORT_INDEX_UDP_47998 8
-#define ML_PORT_INDEX_UDP_47999 9
-#define ML_PORT_INDEX_UDP_48000 10
-#define ML_PORT_INDEX_UDP_48010 11
+#define ML_PORT_INDEX_TCP_9411 0
+#define ML_PORT_INDEX_TCP_9412 1
+#define ML_PORT_INDEX_UDP_9413 8
+#define ML_PORT_INDEX_UDP_9414 9
+#define ML_PORT_INDEX_UDP_9415 10
 
 // Port flags for use with LiTestClientConnectivity()
 #define ML_PORT_FLAG_ALL       0xFFFFFFFF
-#define ML_PORT_FLAG_TCP_47984 0x0001
-#define ML_PORT_FLAG_TCP_47989 0x0002
-#define ML_PORT_FLAG_TCP_48010 0x0004
-#define ML_PORT_FLAG_UDP_47998 0x0100
-#define ML_PORT_FLAG_UDP_47999 0x0200
-#define ML_PORT_FLAG_UDP_48000 0x0400
-#define ML_PORT_FLAG_UDP_48010 0x0800
+#define ML_PORT_FLAG_TCP_9411 0x0001
+#define ML_PORT_FLAG_TCP_9412 0x0002
+#define ML_PORT_FLAG_UDP_9413 0x0100
+#define ML_PORT_FLAG_UDP_9414 0x0200
+#define ML_PORT_FLAG_UDP_9415 0x0400
 
 // Returns the port flags that correspond to ports involved in a failing connection stage, or
 // connection termination error.
