@@ -1009,6 +1009,12 @@ static int sendControllerEventInternal(short controllerNumber, short activeGamep
         return -2;
     }
 
+    // A negative number stays negative through the modulo below, and would
+    // index before the start of currentQueuedControllerPacket.
+    if (controllerNumber < 0) {
+        return -3;
+    }
+
     // HACK: We previously used a short for the buttonFlags argument, but we switched to an
     // int to support additional buttons with Sunshine. Unfortunately, some clients still pass
     // a short, which gets sign extended to an int. This causes all the new button flags to be
