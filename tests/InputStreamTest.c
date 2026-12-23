@@ -7,8 +7,7 @@
 //      src/Platform.c -lpthread -o /tmp/InputStreamTest && /tmp/InputStreamTest
 //
 // Run it again with -fsanitize=address, since a write to a freed packet can go
-// unnoticed without it. -fsanitize=thread checks the locking. It also reports
-// LbqGetItemCount(), which reads the queue length without the lock.
+// unnoticed without it. -fsanitize=thread checks the locking.
 
 #include "Limelight-internal.h"
 
@@ -279,6 +278,19 @@ static void testControllerSurvivesRestart(void) {
     stopStream();
 }
 
+static void testNegativeControllerNumbers(void) {
+    static const short numbers[] = { -1, -15, -16, -17, INT16_MIN };
+    WIRE_PACKET pads[1];
+
+    startStream();
+    for (size_t i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++) {
+        CHECK(sendPad(numbers[i], A_FLAG, 100) == -3);
+    }
+    drain();
+    CHECK(recorded(MULTI_CONTROLLER_MAGIC_GEN5, pads, 1) == 0);
+    stopStream();
+}
+
 static void testMotionTypes(void) {
     WIRE_PACKET motion[4];
 
@@ -374,11 +386,56 @@ static void testConcurrentSenders(void) {
     stopStream();
 }
 
+typedef struct {
+    LINKED_BLOCKING_QUEUE queue;
+    pthread_mutex_t mutex;
+    int count;
+} COUNT_READER;
+
+static void* readItemCount(void* context) {
+    COUNT_READER* reader = context;
+    int count = LbqGetItemCount(&reader->queue);
+
+    pthread_mutex_lock(&reader->mutex);
+    reader->count = count;
+    pthread_mutex_unlock(&reader->mutex);
+    return NULL;
+}
+
+static int readerResult(COUNT_READER* reader) {
+    pthread_mutex_lock(&reader->mutex);
+    int count = reader->count;
+    pthread_mutex_unlock(&reader->mutex);
+    return count;
+}
+
+static void testItemCountWaitsForTheLock(void) {
+    COUNT_READER reader = { .mutex = PTHREAD_MUTEX_INITIALIZER, .count = -1 };
+    LINKED_BLOCKING_QUEUE_ENTRY entry;
+    pthread_t thread;
+
+    CHECK(LbqInitializeLinkedBlockingQueue(&reader.queue, 1) == 0);
+    CHECK(LbqOfferQueueItem(&reader.queue, &entry, &entry) == LBQ_SUCCESS);
+
+    PltLockMutex(&reader.queue.mutex);
+    pthread_create(&thread, NULL, readItemCount, &reader);
+    usleep(100 * 1000);
+    CHECK(readerResult(&reader) == -1);
+    PltUnlockMutex(&reader.queue.mutex);
+
+    pthread_join(thread, NULL);
+    CHECK(readerResult(&reader) == 1);
+    LbqSignalQueueShutdown(&reader.queue);
+    LbqDestroyLinkedBlockingQueue(&reader.queue);
+}
+
 int main(void) {
     static const struct { const char* name; void (*run)(void); } tests[] = {
+        { "item count waits for the lock", testItemCountWaitsForTheLock },
         { "queued updates are batched", testQueuedUpdatesAreBatched },
         { "controller recovers from a full queue", testControllerRecoversFromFullQueue },
         { "controller survives a restart", testControllerSurvivesRestart },
+        { "negative controller numbers", testNegativeControllerNumbers },
         { "motion types", testMotionTypes },
         { "motion recovers from a full queue", testMotionRecoversFromFullQueue },
         { "concurrent motion with a full queue", testConcurrentMotionWithFullQueue },
