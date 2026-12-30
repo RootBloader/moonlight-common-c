@@ -29,6 +29,7 @@ typedef union {
     NV_INPUT_HEADER header;
     NV_KEYBOARD_PACKET keyboard;
     NV_MULTI_CONTROLLER_PACKET controller;
+    NV_REL_MOUSE_MOVE_PACKET mouse;
     SS_CONTROLLER_MOTION_PACKET motion;
 } WIRE_PACKET;
 
@@ -51,7 +52,7 @@ static int failures;
 
 // Stub control stream. Records each packet, and holds the input thread here
 // while the gate is closed so a test can fill the queue behind it.
-int sendInputPacketOnControlStream(unsigned char* data, int length, uint8_t channelId, uint32_t flags, bool moreData) {
+int sendInputPacketOnControlStream(unsigned char* data, unsigned int length, uint8_t channelId, uint32_t flags, bool moreData) {
     int result;
 
     pthread_mutex_lock(&wireMutex);
@@ -68,7 +69,7 @@ int sendInputPacketOnControlStream(unsigned char* data, int length, uint8_t chan
     }
     else {
         WIRE_PACKET packet = { 0 };
-        memcpy(&packet, data, length < (int)sizeof(packet) ? length : (int)sizeof(packet));
+        memcpy(&packet, data, length < sizeof(packet) ? length : sizeof(packet));
         if (packet.header.magic == LE32(KEY_DOWN_EVENT_MAGIC) &&
                 ((uint16_t)LE16(packet.keyboard.keyCode) & 0xFF) == KEY_MARKER) {
             markersSent++;
@@ -85,7 +86,7 @@ int sendInputPacketOnControlStream(unsigned char* data, int length, uint8_t chan
 void flushInputOnControlStream(void) {}
 bool isControlDataInTransit(void) { return false; }
 
-PPLT_CRYPTO_CONTEXT PltCreateCryptoContext(void) { return NULL; }
+PPLT_CRYPTO_CONTEXT PltCreateCryptoContext(unsigned char replayWindowCount) { return NULL; }
 void PltDestroyCryptoContext(PPLT_CRYPTO_CONTEXT ctx) {}
 bool PltEncryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
                        unsigned char* key, int keyLength, unsigned char* iv, int ivLength,
@@ -110,6 +111,7 @@ static void onConnectionTerminated(int errorCode) {
 }
 
 static void onLogMessage(const char* format, ...) {}
+LiLogMessage LogMessageCb = onLogMessage;
 
 static bool waitForFlag(const bool* flag) {
     for (int i = 0; i < WAIT_LIMIT_MS; i++) {
@@ -134,7 +136,7 @@ static int sendKey(short keyCode) {
     return LiSendKeyboardEvent(keyCode, KEY_ACTION_DOWN, 0);
 }
 
-static int sendPad(short number, int buttonFlags, short leftStickX) {
+static int sendPad(uint8_t number, int buttonFlags, short leftStickX) {
     return LiSendMultiControllerEvent(number, 0x1, buttonFlags, 0, 0, leftStickX, 0, 0, 0);
 }
 
@@ -216,7 +218,7 @@ static void testQueuedUpdatesAreBatched(void) {
     setGate(false);
     drain();
 
-    CHECK(recorded(MULTI_CONTROLLER_MAGIC_GEN5, pads, 4) == 2);
+    CHECK(recorded(MULTI_CONTROLLER_MAGIC, pads, 4) == 2);
     CHECK((short)LE16(pads[0].controller.leftStickX) == 3);
     CHECK(pads[0].controller.buttonFlags == 0);
     CHECK((short)LE16(pads[1].controller.leftStickX) == 5);
@@ -247,7 +249,7 @@ static void testControllerRecoversFromFullQueue(void) {
     drain();
     CHECK(sendPad(0, 0, 0) == 0);
     drain();
-    int count = recorded(MULTI_CONTROLLER_MAGIC_GEN5, pads, 8);
+    int count = recorded(MULTI_CONTROLLER_MAGIC, pads, 8);
     CHECK(count == 2);
     CHECK(count >= 1 && (short)LE16(pads[0].controller.leftStickX) == 300);
     CHECK(count >= 2 && (short)LE16(pads[1].controller.leftStickX) == 0);
@@ -272,22 +274,54 @@ static void testControllerSurvivesRestart(void) {
     startStream();
     CHECK(sendPad(3, 0, 200) == 0);
     drain();
-    int count = recorded(MULTI_CONTROLLER_MAGIC_GEN5, pads, 4);
+    int count = recorded(MULTI_CONTROLLER_MAGIC, pads, 4);
     CHECK(count == 1);
     CHECK(count >= 1 && (short)LE16(pads[0].controller.leftStickX) == 200);
     stopStream();
 }
 
-static void testNegativeControllerNumbers(void) {
-    static const short numbers[] = { -1, -15, -16, -17, INT16_MIN };
-    WIRE_PACKET pads[1];
+static void testControllerNumbersWrap(void) {
+    WIRE_PACKET pads[2];
+
+    // 255 is what a caller's -1 becomes
+    startStream();
+    CHECK(sendPad(16, 0, 100) == 0);
+    drain();
+    CHECK(sendPad(255, 0, 200) == 0);
+    drain();
+    CHECK(recorded(MULTI_CONTROLLER_MAGIC, pads, 2) == 2);
+    CHECK(pads[0].controller.controllerNumber == LE16(0));
+    CHECK(pads[1].controller.controllerNumber == LE16(15));
+    stopStream();
+}
+
+// Motion on each side of a click must stay on its own side, or a drag starts
+// from the wrong place
+static void testButtonsEndMouseBatches(void) {
+    WIRE_PACKET moves[4];
 
     startStream();
-    for (size_t i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++) {
-        CHECK(sendPad(numbers[i], A_FLAG, 100) == -3);
-    }
+    blockSender();
+    CHECK(LiSendMouseMoveEvent(1, 0) == 0);
+    CHECK(LiSendMouseMoveEvent(2, 0) == 0);
+    CHECK(LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT) == 0);
+    CHECK(LiSendMouseMoveEvent(4, 0) == 0);
+    CHECK(LiSendMouseMoveEvent(8, 0) == 0);
+    setGate(false);
     drain();
-    CHECK(recorded(MULTI_CONTROLLER_MAGIC_GEN5, pads, 1) == 0);
+
+    CHECK(recorded(MOUSE_MOVE_REL_MAGIC, moves, 4) == 2);
+    CHECK((short)BE16(moves[0].mouse.deltaX) == 3);
+    CHECK((short)BE16(moves[1].mouse.deltaX) == 12);
+    CHECK(recorded(MOUSE_BUTTON_DOWN_EVENT_MAGIC, moves, 4) == 1);
+
+    // The filler key that blocked the sender is first
+    pthread_mutex_lock(&wireMutex);
+    CHECK(wireCount == 4);
+    CHECK(wire[1].header.magic == LE32(MOUSE_MOVE_REL_MAGIC));
+    CHECK(wire[2].header.magic == LE32(MOUSE_BUTTON_DOWN_EVENT_MAGIC));
+    CHECK(wire[3].header.magic == LE32(MOUSE_MOVE_REL_MAGIC));
+    pthread_mutex_unlock(&wireMutex);
     stopStream();
 }
 
@@ -381,61 +415,61 @@ static void testConcurrentSenders(void) {
     wireCount = 0;
     CHECK(sendPad(0, 0, 1234) == 0);
     drain();
-    CHECK(recorded(MULTI_CONTROLLER_MAGIC_GEN5, pads, 1) == 1);
+    CHECK(recorded(MULTI_CONTROLLER_MAGIC, pads, 1) == 1);
     CHECK((short)LE16(pads[0].controller.leftStickX) == 1234);
     stopStream();
 }
 
 typedef struct {
     LINKED_BLOCKING_QUEUE queue;
-    pthread_mutex_t mutex;
-    int count;
+    atomic_bool stop;
+    atomic_bool outOfRange;
 } COUNT_READER;
 
 static void* readItemCount(void* context) {
     COUNT_READER* reader = context;
-    int count = LbqGetItemCount(&reader->queue);
 
-    pthread_mutex_lock(&reader->mutex);
-    reader->count = count;
-    pthread_mutex_unlock(&reader->mutex);
+    while (!atomic_load(&reader->stop)) {
+        int count = LbqGetItemCount(&reader->queue);
+        if (count < 0 || count > 1) {
+            atomic_store(&reader->outOfRange, true);
+        }
+    }
     return NULL;
 }
 
-static int readerResult(COUNT_READER* reader) {
-    pthread_mutex_lock(&reader->mutex);
-    int count = reader->count;
-    pthread_mutex_unlock(&reader->mutex);
-    return count;
-}
-
-static void testItemCountWaitsForTheLock(void) {
-    COUNT_READER reader = { .mutex = PTHREAD_MUTEX_INITIALIZER, .count = -1 };
+// The count is read without the queue's lock. -fsanitize=thread checks that it's
+// still safe while another thread changes the queue.
+static void testItemCountDuringChanges(void) {
+    COUNT_READER reader = { 0 };
     LINKED_BLOCKING_QUEUE_ENTRY entry;
     pthread_t thread;
+    void* data;
 
     CHECK(LbqInitializeLinkedBlockingQueue(&reader.queue, 1) == 0);
-    CHECK(LbqOfferQueueItem(&reader.queue, &entry, &entry) == LBQ_SUCCESS);
-
-    PltLockMutex(&reader.queue.mutex);
     pthread_create(&thread, NULL, readItemCount, &reader);
-    usleep(100 * 1000);
-    CHECK(readerResult(&reader) == -1);
-    PltUnlockMutex(&reader.queue.mutex);
-
+    for (int i = 0; i < 20000; i++) {
+        CHECK(LbqOfferQueueItem(&reader.queue, &entry, &entry) == LBQ_SUCCESS);
+        CHECK(LbqGetItemCount(&reader.queue) == 1);
+        CHECK(LbqPollQueueElement(&reader.queue, &data) == LBQ_SUCCESS);
+        CHECK(LbqGetItemCount(&reader.queue) == 0);
+    }
+    atomic_store(&reader.stop, true);
     pthread_join(thread, NULL);
-    CHECK(readerResult(&reader) == 1);
+    CHECK(!atomic_load(&reader.outOfRange));
+
     LbqSignalQueueShutdown(&reader.queue);
     LbqDestroyLinkedBlockingQueue(&reader.queue);
 }
 
 int main(void) {
     static const struct { const char* name; void (*run)(void); } tests[] = {
-        { "item count waits for the lock", testItemCountWaitsForTheLock },
+        { "item count during changes", testItemCountDuringChanges },
         { "queued updates are batched", testQueuedUpdatesAreBatched },
         { "controller recovers from a full queue", testControllerRecoversFromFullQueue },
         { "controller survives a restart", testControllerSurvivesRestart },
-        { "negative controller numbers", testNegativeControllerNumbers },
+        { "controller numbers wrap", testControllerNumbersWrap },
+        { "buttons end mouse batches", testButtonsEndMouseBatches },
         { "motion types", testMotionTypes },
         { "motion recovers from a full queue", testMotionRecoversFromFullQueue },
         { "concurrent motion with a full queue", testConcurrentMotionWithFullQueue },
@@ -444,7 +478,6 @@ int main(void) {
     int failedTests = 0;
 
     ListenerCallbacks.connectionTerminated = onConnectionTerminated;
-    ListenerCallbacks.logMessage = onLogMessage;
 
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
         int before = failures;
